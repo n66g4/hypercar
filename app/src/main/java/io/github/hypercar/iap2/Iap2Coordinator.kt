@@ -268,7 +268,9 @@ class Iap2Coordinator(
             bluetooth?.let { existing ->
                 if (existing.isRunning) {
                     existing.setSessionEnabled(allowSessions, "startTransport-existing", inboundAttempt = inboundAttempt)
-                    if (allowSessions) existing.setOutboundPausedForWifi(false)
+                    if (allowSessions && !io.github.hypercar.session.HyperCarRepo.t113InboundAdmissionGraceActive()) {
+                        existing.setOutboundPausedForWifi(false)
+                    }
                     existing.setCarPlayMarkerEnabled(true)
                     log(if (allowSessions) "IAP2: 已在运行，允许会话且保留 SDP 注册" else "IAP2: 仅保留 iPhone 身份声明，暂停会话与出站；SDP 已注册=${existing.isListening}")
                     return

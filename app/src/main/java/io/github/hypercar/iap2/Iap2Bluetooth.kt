@@ -1070,7 +1070,9 @@ class Iap2Bluetooth internal constructor(
         while (running && generation.get() == myGeneration) {
             // 会话期间静默：两条 RFCOMM 会互相踩（见 sessionOwner 注释）
             val ticket = sessions.ticket()
-            if (ticket == null || sessions.outboundPausedForWifi || isSessionActive || !canStartSession()) {
+            if (ticket == null || sessions.outboundPausedForWifi || isSessionActive || !canStartSession() ||
+                profile.id == HeadUnitProfiles.LANTONDA_T113_ID &&
+                io.github.hypercar.session.HyperCarRepo.t113InboundAdmissionGraceActive()) {
                 if (!worker.awaitOutboundRetry(2_000)) return
                 continue
             }
@@ -1309,6 +1311,7 @@ class Iap2Bluetooth internal constructor(
                 reconnect.connectFailed(registration)
                 if (reconnect.waitingInbound) {
                     log("BT-PHASE1: T113 出站暂停 attempt=${reconnect.attempt} stage=$stage ${bluetoothError(error)}，保留入站监听")
+                    io.github.hypercar.session.HyperCarRepo.maybeRefreshT113StaleTransport(device.address)
                     return
                 }
             }
@@ -2047,6 +2050,10 @@ private class RfcommLinkChannel(
                 val action = if (firstByte.round.waitingInbound) "等待入站、新 ACL 或手动重试"
                     else "入站优先，允许一次延迟重试 delayMs=${T113Reconnect.RETRY_DELAY_MS}"
                 log("BT-PHASE1: T113 出站零收发 timeout=$silentTimeout registration=${transport.registration} $action")
+                if (firstByte.round.waitingInbound) {
+                    val peer = runCatching { transport.socket.remoteDevice.address }.getOrNull()
+                    io.github.hypercar.session.HyperCarRepo.maybeRefreshT113StaleTransport(peer)
+                }
             }
             engine.reportDiscardedMfi(if (isCancelled) "local_cancel" else "transport_ended")
             engine.endHudTrace("transport_ended")

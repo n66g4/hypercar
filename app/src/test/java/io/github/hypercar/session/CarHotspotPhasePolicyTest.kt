@@ -8,7 +8,7 @@ class CarHotspotPhasePolicyTest {
     private val t113 = HeadUnitProfiles.LANTONDA_T113_ID
     private val peer = "AA:BB:CC:DD:EE:FF"
 
-    @Test fun onlyManualRestartOfSameBondedT113GetsShortWait() {
+    @Test fun t113Phase1RoundStartsAfterUserStopForManualOrCompanionRetry() {
         val gate = T113Reconnect()
         gate.begin(t113, true, 1, 10)
         assertNull(gate.outbound(peer))
@@ -26,9 +26,25 @@ class CarHotspotPhasePolicyTest {
         assertNull(gate.outbound(peer))
         gate.stopped(t113, "app_stop", peer)
         gate.begin(t113, false, 4, 40)
-        assertNull(gate.outbound(peer))
+        assertNotNull(gate.outbound(peer))
         gate.begin(t113, true, 5, 50)
         assertNull(gate.outbound(peer))
+    }
+
+    @Test fun t113DefersOutboundRightAfterReconnectBegins() {
+        val gate = T113Reconnect()
+        gate.stopped(t113, "app_stop", peer)
+        gate.begin(t113, true, 1, 1_000)
+        val round = gate.outbound(peer)!!
+        assertFalse(round.canDial(1_000))
+        assertTrue(round.canDial(1_000 + CarHotspotPhasePolicy.T113_PHASE1_PREFER_INBOUND_MS))
+    }
+
+    @Test fun t113DefersInboundAdmissionPauseOnlyOnUserStop() {
+        assertTrue(CarHotspotPhasePolicy.defersInboundAdmissionPause(t113, "app_stop"))
+        assertTrue(CarHotspotPhasePolicy.defersInboundAdmissionPause(t113, "app_retry"))
+        assertFalse(CarHotspotPhasePolicy.defersInboundAdmissionPause(t113, "failure"))
+        assertFalse(CarHotspotPhasePolicy.defersInboundAdmissionPause(HeadUnitProfiles.BMW_ID6.id, "app_stop"))
     }
 
     @Test fun t113SlowFirstPacketFromIssue373StillNegotiates() {
@@ -126,7 +142,8 @@ class CarHotspotPhasePolicyTest {
                 gate.acl(peer, true, 11030) { 2 }
             }
             val next = gate.outbound(peer)!!
-            assertTrue(next.beginDial(3, 11031) { cancelled.add(3L) })
+            val afterPhase1Defer = 11030 + CarHotspotPhasePolicy.T113_PHASE1_PREFER_INBOUND_MS + 1
+            assertTrue(next.beginDial(3, afterPhase1Defer) { cancelled.add(3L) })
             assertFalse(old.dialCurrent(2))
             assertFalse(old.claimOutbound(2))
             old.connectFailed(2)
@@ -170,6 +187,20 @@ class CarHotspotPhasePolicyTest {
         val writing = T113Reconnect.FirstByte(round)
         assertFalse(writing.expire(8000, 0))
         assertFalse(writing.expire(8020, 1))
+    }
+
+    @Test fun staleAclRefreshConsumableOncePerRoundAfterSilenceOrFailures() {
+        val round = T113Reconnect.Round(1, peer, 0)
+        assertFalse(round.shouldConsumeStaleAclRefresh())
+        assertTrue(round.claimOutbound(1))
+        assertTrue(round.silent(1))
+        assertTrue(round.shouldConsumeStaleAclRefresh())
+        assertFalse(round.shouldConsumeStaleAclRefresh())
+        val failed = T113Reconnect.Round(2, peer, 0)
+        failed.connectFailed()
+        failed.connectFailed()
+        assertTrue(failed.shouldConsumeStaleAclRefresh())
+        assertFalse(failed.shouldConsumeStaleAclRefresh())
     }
 
     @Test fun silentOrFailedDialsYieldUntilNewAclOrNewAttempt() {

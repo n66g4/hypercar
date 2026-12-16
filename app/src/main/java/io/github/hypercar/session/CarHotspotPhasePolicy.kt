@@ -4,6 +4,13 @@ import io.github.hypercar.headunit.HeadUnitProfiles
 
 /** T113 needs Bluetooth activation even if Android still has the last hotspot. */
 internal object CarHotspotPhasePolicy {
+    /** 用户断开后车机常在数秒内 BT-S；此间勿 `pauseSessions` 拒掉入站。 */
+    const val T113_INBOUND_ADMISSION_GRACE_MS = 15_000L
+    /** 新一轮连接开始时先等入站，再走出站 BT-C（stale ACL 上出站常空协商）。 */
+    const val T113_PHASE1_PREFER_INBOUND_MS = 8_000L
+    /** ACL 刚上联后暂缓出站，避免立刻 `connect()` 失败。 */
+    const val T113_ACL_UP_OUTBOUND_PAUSE_MS = 8_000L
+
     fun cacheResumeBlockReason(profileId: String): String? = when (profileId) {
         HeadUnitProfiles.LANTONDA_T113_ID -> "t113_waiting_for_live_credentials"
         HeadUnitProfiles.LINCOLN_ID -> "lincoln_waiting_for_live_credentials"
@@ -13,6 +20,13 @@ internal object CarHotspotPhasePolicy {
     fun releaseLease(profileId: String, stopOrigin: String): Boolean =
         profileId == HeadUnitProfiles.LINCOLN_ID || profileId == HeadUnitProfiles.LANTONDA_T113_ID &&
             (stopOrigin == "app_stop" || stopOrigin == "app_retry")
+
+    fun defersInboundAdmissionPause(profileId: String, stopOrigin: String): Boolean =
+        profileId == HeadUnitProfiles.LANTONDA_T113_ID && releaseLease(profileId, stopOrigin)
+
+    /** T113：出站零收发后自动断开配置文件以制造 ACL 边沿（每轮一次，无设置项）。 */
+    fun refreshTransportOnStaleOutbound(profileId: String): Boolean =
+        profileId == HeadUnitProfiles.LANTONDA_T113_ID
 }
 
 /** One manual restart of the same bonded T113. Never carry a dial budget across ACLs. */
@@ -35,8 +49,12 @@ internal class T113Reconnect {
 
     @Synchronized fun begin(profile: String, manual: Boolean, attempt: Long, now: Long) {
         active?.retire()
-        active = stoppedPeer?.takeIf { manual && profile == HeadUnitProfiles.LANTONDA_T113_ID }
-            ?.let { Round(attempt, it, now) }
+        active = stoppedPeer?.takeIf { profile == HeadUnitProfiles.LANTONDA_T113_ID }
+            ?.let { peer ->
+                Round(attempt, peer, now).also { round ->
+                    round.deferOutboundUntil(now + CarHotspotPhasePolicy.T113_PHASE1_PREFER_INBOUND_MS)
+                }
+            }
         stoppedPeer = null
     }
 
@@ -52,7 +70,9 @@ internal class T113Reconnect {
         val old = outbound(peer) ?: return
         if (at < old.lastEdge || at == old.lastEdge && !connected) return
         old.lastEdge = at
-        if (!connected) {
+        if (connected) {
+            old.deferOutboundUntil(at + CarHotspotPhasePolicy.T113_ACL_UP_OUTBOUND_PAUSE_MS)
+        } else {
             old.retire()
             active = Round(old.attempt, old.peer, at, lastRegistration())
         }
@@ -72,11 +92,27 @@ internal class T113Reconnect {
         private var retryRegistration: Long? = null
         private var pendingRegistration: Long? = null
         private var cancelPending: (() -> Unit)? = null
+        private var outboundPausedUntilMs = 0L
+        private var aclRefreshConsumed = false
         val waitingInbound: Boolean
             @Synchronized get() = retired || completed || inbound || silentOutbound || failures >= 2 || retryRegistration != null
 
+        @Synchronized fun deferOutboundUntil(untilMs: Long) {
+            outboundPausedUntilMs = maxOf(outboundPausedUntilMs, untilMs)
+        }
+
+        @Synchronized fun outboundPaused(nowMs: Long) = nowMs < outboundPausedUntilMs
+
+        @Synchronized fun shouldConsumeStaleAclRefresh(): Boolean {
+            if (aclRefreshConsumed || completed || inbound || retired) return false
+            if (!silentOutbound && failures < 2) return false
+            aclRefreshConsumed = true
+            return true
+        }
+
         // Worker wakeups can arrive early. Only a real dial consumes the single retry.
-        @Synchronized fun canDial(now: Long) = pendingRegistration == null && !waitingInbound && now >= (retryAt ?: 0L)
+        @Synchronized fun canDial(now: Long) =
+            pendingRegistration == null && !waitingInbound && !outboundPaused(now) && now >= (retryAt ?: 0L)
 
         @Synchronized fun beginDial(registration: Long, now: Long, cancel: () -> Unit = {}): Boolean {
             if (!canDial(now) || registration <= maxOf(retiredThrough, owner)) return false

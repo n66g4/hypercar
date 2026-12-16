@@ -26,6 +26,7 @@ import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import io.github.hypercar.autowake.AutoStart
 import io.github.hypercar.autowake.CarCompanionWake
+import io.github.hypercar.bluetooth.BtProfiles
 import io.github.hypercar.bluetooth.CarProfileGuard
 import io.github.hypercar.bluetooth.ReconnectDiscoverability
 import io.github.hypercar.bluetooth.knownBondedCar
@@ -641,6 +642,89 @@ object HyperCarRepo {
     @Volatile private var observingBluetoothState = false
 
     internal val t113Reconnect = T113Reconnect()
+
+    @Volatile private var t113InboundAdmissionGraceUntil = 0L
+    private var t113InboundAdmissionGraceJob: Job? = null
+    @Volatile private var t113GracePendingTransportRefresh = false
+
+    internal fun t113InboundAdmissionGraceActive(): Boolean =
+        SystemClock.elapsedRealtime() < t113InboundAdmissionGraceUntil
+
+    private fun scheduleT113InboundAdmissionGrace() {
+        val graceMs = CarHotspotPhasePolicy.T113_INBOUND_ADMISSION_GRACE_MS
+        val until = SystemClock.elapsedRealtime() + graceMs
+        t113InboundAdmissionGraceUntil = until
+        t113GracePendingTransportRefresh = true
+        t113InboundAdmissionGraceJob?.cancel()
+        t113InboundAdmissionGraceJob = scope.launch {
+            val waitMs = until - SystemClock.elapsedRealtime()
+            if (waitMs > 0) delay(waitMs)
+            if (t113InboundAdmissionGraceUntil != until) return@launch
+            t113InboundAdmissionGraceUntil = 0L
+            t113InboundAdmissionGraceJob = null
+            if (hasCurrentSession) {
+                t113GracePendingTransportRefresh = false
+                return@launch
+            }
+            if (t113GracePendingTransportRefresh) {
+                t113GracePendingTransportRefresh = false
+                refreshT113TransportProfiles(SettingsStore.targetCarMac, "inbound_grace_expired")
+            }
+            iap2?.pauseSessions(closeCurrent = false)
+            log("BT-PHASE1: T113 入站宽限 ${graceMs / 1000}s 结束，暂停 iAP2 会话")
+            if (keepIdleIdentity) startIdentityOnly()
+        }
+    }
+
+    /** T113 且宽限进行中：RFCOMM 仍接收车机 BT-S，但不走 identity-only 关会话。 */
+    private fun maintainT113InboundAdmissionGrace() {
+        if (!t113InboundAdmissionGraceActive() || hasCurrentSession) return
+        val context = appContext() ?: return
+        val profile = connectionProfile()?.profile ?: return
+        if (profile.id != HeadUnitProfiles.LANTONDA_T113_ID) return
+        stopWifiReconnectMonitor()
+        reconnectJob?.cancel()
+        reconnectJob = null
+        CarProfileGuard.stop()
+        val coordinator = coordinatorFor(context, profile)
+        coordinator.start { false }
+        coordinator.pauseOutboundForWifi()
+        runCatching { context.startForegroundService(HyperCarService.identityIntent(context)) }
+            .onFailure { log("SERVICE: 身份声明保活启动失败 ${it.message}") }
+        log("BT-PHASE1: T113 入站宽限内保持会话准入，暂停出站拨号")
+    }
+
+    private fun cancelT113InboundAdmissionGrace(reason: String) {
+        if (t113InboundAdmissionGraceUntil == 0L && t113InboundAdmissionGraceJob == null) return
+        t113InboundAdmissionGraceUntil = 0L
+        t113GracePendingTransportRefresh = false
+        t113InboundAdmissionGraceJob?.cancel()
+        t113InboundAdmissionGraceJob = null
+        log("BT-PHASE1: T113 取消入站宽限 reason=$reason")
+    }
+
+    internal fun maybeRefreshT113StaleTransport(peer: String?) {
+        if (!CarHotspotPhasePolicy.refreshTransportOnStaleOutbound(headUnitProfile.id)) return
+        val address = peer?.takeIf { it.isNotBlank() } ?: SettingsStore.targetCarMac ?: return
+        val round = t113Reconnect.outbound(address) ?: return
+        if (!round.shouldConsumeStaleAclRefresh()) return
+        refreshT113TransportProfiles(address, "stale_outbound")
+    }
+
+    private fun refreshT113TransportProfiles(mac: String?, reason: String) {
+        if (!CarHotspotPhasePolicy.refreshTransportOnStaleOutbound(headUnitProfile.id)) return
+        val address = mac?.takeIf { it.isNotBlank() } ?: return
+        val context = appContext() ?: return
+        val device = bondedDeviceOf(address) ?: return
+        scope.launch(Dispatchers.IO) {
+            val dropped = BtProfiles.disconnect(context, device) { !hasCurrentSession }
+            if (dropped.isEmpty()) {
+                log("BT-PHASE1: T113 无需刷新 ACL reason=$reason peer=$address（配置文件本未连接）")
+            } else {
+                log("BT-PHASE1: T113 断开 ${dropped.joinToString()} 以刷新 ACL reason=$reason peer=$address")
+            }
+        }
+    }
 
     internal fun recordLiveCarAcl(address: String, connected: Boolean, observedAt: Long) {
         t113Reconnect.acl(address, connected, observedAt) { io.github.hypercar.iap2.RfcommTransport.lastRegistration }
@@ -1582,6 +1666,9 @@ object HyperCarRepo {
             "${profile.id} remote=${selection.remote} " +
                 "activation=${profile.requireAirplayActivation} outbound=${profile.allowOutboundIap2} " +
                 "profileGuard=${profile.dropProfilesBeforeIap2}", SystemClock.uptimeMillis(), aclWake))
+        if (profile.id == HeadUnitProfiles.LANTONDA_T113_ID) {
+            cancelT113InboundAdmissionGrace("connect_attempt")
+        }
         t113Reconnect.begin(profile.id, manual, connectionAttemptId, SystemClock.elapsedRealtime())
         hcp3AudioHandoff = if (profile.preserveAudioAfterRfcomm) {
             projectionTargetEpoch.captureRfcommSelection(::sessionTargetCar)?.let { car ->
@@ -1866,7 +1953,13 @@ object HyperCarRepo {
                     appContext()?.let { io.github.hypercar.autowake.AutomaticConnectionResume.pause(it) }
                     io.github.hypercar.settings.SettingsRevision.bump()
                     // releaseSessionResources closes the old RFCOMM after the AirPlay exit.
-                    iap2?.pauseSessions(closeCurrent = false)
+                    val stopOrigin = if (userInitiated) "app_stop" else "transport_or_policy"
+                    if (CarHotspotPhasePolicy.defersInboundAdmissionPause(headUnitProfile.id, stopOrigin)) {
+                        log("BT-PHASE1: T113 用户断开，${CarHotspotPhasePolicy.T113_INBOUND_ADMISSION_GRACE_MS / 1000}s 内保留 iAP2 入站等待 live 5703")
+                        scheduleT113InboundAdmissionGrace()
+                    } else {
+                        iap2?.pauseSessions(closeCurrent = false)
+                    }
                     log("AUTO: 手动停止 attempt=$attempt，暂停自动建链 10 分钟；保留 iPhone SDP，手动启动将解除暂停")
                 }
                 userDisconnectRequested = !automaticConnectionAllowed
@@ -1882,6 +1975,7 @@ object HyperCarRepo {
                     graceful = userInitiated, lossNetwork = lossNetwork,
                     stopOrigin = if (userInitiated) "app_stop" else "transport_or_policy")
                 if (keepListening) startStandbyListening()
+                else if (t113InboundAdmissionGraceActive()) maintainT113InboundAdmissionGrace()
                 else if (keepIdleIdentity) startIdentityOnly()
                 else stopStandbyListening()
                 appContext()?.let { scheduleAutomaticResume(it) }
@@ -2225,7 +2319,7 @@ object HyperCarRepo {
 
     /** Keep the same SDP/SCN, but never run a handshake or outbound probe during cooldown. */
     private fun startIdentityOnly() {
-        if (!keepIdleIdentity || hasCurrentSession) return
+        if (t113InboundAdmissionGraceActive() || !keepIdleIdentity || hasCurrentSession) return
         val context = appContext() ?: return
         val profile = connectionProfile()?.profile ?: return
         stopWifiReconnectMonitor()
@@ -4079,9 +4173,11 @@ object HyperCarRepo {
                     } == true
                 },
                 onFreshCredentialsEnqueued = { report ->
-                    if (p.id == HeadUnitProfiles.LANTONDA_T113_ID && report.legacyWifiConfiguration)
+                    if (p.id == HeadUnitProfiles.LANTONDA_T113_ID && report.legacyWifiConfiguration) {
+                        cancelT113InboundAdmissionGrace("live_5703")
                         t113Reconnect.credentials(diagnosticId, report.bluetoothHotspot?.peer,
                             report.sourceGeneration?.rfcommRegistration)
+                    }
                     manualBmw?.onCredentials(report)
                     revokeCtrlForCredentials(report)
                 },
@@ -4141,8 +4237,11 @@ object HyperCarRepo {
                 accepted
             }
             // startEndpointReceiver already resumes the outbound worker on an existing listener.
-            if (manual && p.id == HeadUnitProfiles.LANTONDA_T113_ID) {
-                log("BT-PHASE1: T113 手动连接，等待本轮蓝牙热点凭据")
+            if (p.id == HeadUnitProfiles.LANTONDA_T113_ID &&
+                CarHotspotPhasePolicy.cacheResumeBlockReason(p.id) != null
+            ) {
+                log("SESSION: 等待本轮蓝牙热点凭据（0x5703）；不沿用缓存 Wi-Fi，保持监听")
+                if (manual) log("BT-PHASE1: T113 手动连接，等待本轮蓝牙热点凭据")
             }
             var endpointWait = EndpointWait.INITIAL
             val citroenReconnect = CitroenPairedReconnect<Network>().takeIf {
@@ -5074,7 +5173,10 @@ object HyperCarRepo {
         runCatching { RustCoreBridge.nativeStopCarWith(connectionAttemptId) }
         proactiveActivation.set(null)
         val retainBluetooth = keepListening || closeTargetRfcommOnly
+        val t113InboundGrace = t113InboundAdmissionGraceActive()
         if (retainBluetooth) {
+            endOldRfcomm?.close?.invoke()
+        } else if (t113InboundGrace) {
             endOldRfcomm?.close?.invoke()
         } else if (keepIdleIdentity) {
             iap2?.pauseSessions()
@@ -8640,7 +8742,13 @@ object HyperCarRepo {
         scope.launch {
             withTimeoutOrNull(JOIN_TIMEOUT_MILLIS) { previous?.join() }
             autoConnectChanges.lock()
-            try { if (keepIdleIdentity) startIdentityOnly() else startStandbyListening() }
+            try {
+                when {
+                    t113InboundAdmissionGraceActive() -> maintainT113InboundAdmissionGrace()
+                    keepIdleIdentity -> startIdentityOnly()
+                    else -> startStandbyListening()
+                }
+            }
             finally { autoConnectChanges.unlock() }
         }
     }
